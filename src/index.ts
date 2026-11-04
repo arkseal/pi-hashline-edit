@@ -30,6 +30,8 @@ Ops:
 - CUT N.=M: Deletes lines N..M
 TAG is the 4-hex snapshot tag visible when reading/searching files.`;
 
+const MAX_DECORATE_FILE_SIZE = 2 * 1024 * 1024; // 2MB
+
 export default function hashlineEditExtension(pi: ExtensionAPI) {
   // 1. Register hashline_edit tool
   pi.registerTool({
@@ -37,6 +39,7 @@ export default function hashlineEditExtension(pi: ExtensionAPI) {
     label: "Hashline Edit",
     description: HASHLINE_DESCRIPTION,
     promptSnippet: "Edit files with token-efficient hashline patches (PUT N.=M:, CUT, etc.)",
+    executionMode: "sequential",
     parameters: Type.Object(
       {
         patchText: Type.String({
@@ -45,10 +48,11 @@ export default function hashlineEditExtension(pi: ExtensionAPI) {
       },
       { additionalProperties: false }
     ),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await applyHashlinePatch(params.patchText, ctx.cwd);
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const result = await applyHashlinePatch(params.patchText, ctx.cwd, signal);
       return {
         content: [{ type: "text", text: result.output }],
+        isError: !result.success,
         details: {
           success: result.success,
           updatedFiles: result.updatedFiles,
@@ -65,6 +69,7 @@ export default function hashlineEditExtension(pi: ExtensionAPI) {
     description:
       "Structural syntax-aware code rewrite using ast-grep. Transforms pattern matches into rewrite template.",
     promptSnippet: "Syntax-aware pattern search and replace across files",
+    executionMode: "sequential",
     parameters: Type.Object(
       {
         pattern: Type.String({
@@ -86,10 +91,11 @@ export default function hashlineEditExtension(pi: ExtensionAPI) {
       },
       { additionalProperties: false }
     ),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const result = await executeAstEdit(params, ctx.cwd);
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const result = await executeAstEdit(params, ctx.cwd, signal);
       return {
         content: [{ type: "text", text: result.output }],
+        isError: !result.success,
         details: result.details,
       };
     },
@@ -97,24 +103,36 @@ export default function hashlineEditExtension(pi: ExtensionAPI) {
 
   // 3. Decorate file read results with [path#tag] headers so the model knows the current tag
   pi.on("tool_result", async (event, ctx) => {
-    if (event.toolName !== "read" || !event.input?.path) return;
+    if (event.toolName !== "read" || !event.input?.path || event.isError) return;
 
     try {
       const filePath = String(event.input.path);
       const absPath = path.isAbsolute(filePath) ? filePath : path.resolve(ctx.cwd, filePath);
-      const content = await fs.readFile(absPath, "utf-8");
+
+      const stat = await fs.stat(absPath);
+      if (!stat.isFile() || stat.size > MAX_DECORATE_FILE_SIZE) return;
+
+      const content = await fs.readFile(absPath, {
+        encoding: "utf-8",
+        signal: ctx.signal,
+      });
       const tag = computeSnapshotTag(content);
       const relPath = path.relative(ctx.cwd, absPath).replaceAll("\\", "/");
 
       const header = `[${relPath}#${tag}]\n`;
-      if (Array.isArray(event.content)) {
-        for (const item of event.content) {
-          if (item.type === "text" && typeof item.text === "string") {
-            if (!item.text.startsWith("[")) {
-              item.text = header + item.text;
-            }
+      let modified = false;
+      const newContent = (event.content || []).map((item) => {
+        if (item.type === "text" && typeof item.text === "string") {
+          if (!item.text.startsWith("[")) {
+            modified = true;
+            return { ...item, text: header + item.text };
           }
         }
+        return item;
+      });
+
+      if (modified) {
+        return { content: newContent };
       }
     } catch {
       // ignore

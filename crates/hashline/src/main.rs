@@ -1,10 +1,47 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use hashline::{apply_patch_to_content, compute_snapshot_tag, parse_patch, HashlineOp};
+
+enum StagedAction {
+    Delete {
+        path: PathBuf,
+        display_path: String,
+    },
+    Write {
+        dest_path: PathBuf,
+        content: String,
+        source_to_remove: Option<PathBuf>,
+        new_tag: String,
+    },
+}
+
+fn write_atomic(dest_path: &Path, content: &str, temp_counter: usize) -> io::Result<()> {
+    let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = dest_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "hashline_edit".to_string());
+
+    let temp_name = format!(".{}.tmp.{}.{}", file_name, process::id(), temp_counter);
+    let temp_path = parent.join(temp_name);
+
+    // Write to temporary file first
+    fs::write(&temp_path, content)?;
+
+    // Atomically rename into place
+    if let Err(e) = fs::rename(&temp_path, dest_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -56,42 +93,46 @@ fn main() {
                 }
             };
 
-            for patch in patches {
-                let target_path = Path::new(&patch.file_path);
+            // Phase 1: Pre-validation and preparation across ALL patches
+            let mut staged_actions: Vec<StagedAction> = Vec::new();
 
-                // Handle file operations
+            for patch in &patches {
+                let target_path = PathBuf::from(&patch.file_path);
+
                 let mut should_remove = false;
-                let mut move_dest: Option<String> = None;
+                let mut move_dest: Option<PathBuf> = None;
 
                 for op in &patch.ops {
                     match op {
                         HashlineOp::RemoveFile => should_remove = true,
-                        HashlineOp::MoveFile { dest } => move_dest = Some(dest.clone()),
+                        HashlineOp::MoveFile { dest } => {
+                            move_dest = Some(PathBuf::from(dest));
+                        }
                         _ => {}
                     }
                 }
 
                 if should_remove {
-                    if target_path.exists() {
-                        fs::remove_file(target_path).unwrap_or_else(|e| {
-                            eprintln!("Failed to delete {}: {}", patch.file_path, e);
-                            process::exit(1);
-                        });
-                        println!("Deleted: {}", patch.file_path);
-                    }
+                    staged_actions.push(StagedAction::Delete {
+                        path: target_path,
+                        display_path: patch.file_path.clone(),
+                    });
                     continue;
                 }
 
                 let original_content = if target_path.exists() {
-                    fs::read_to_string(target_path).unwrap_or_else(|e| {
-                        eprintln!("Failed to read {}: {}", patch.file_path, e);
-                        process::exit(1);
-                    })
+                    match fs::read_to_string(&target_path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("Failed to read {}: {}", patch.file_path, e);
+                            process::exit(1);
+                        }
+                    }
                 } else {
                     String::new()
                 };
 
-                let updated_content = match apply_patch_to_content(&original_content, &patch) {
+                let updated_content = match apply_patch_to_content(&original_content, patch) {
                     Ok(c) => c,
                     Err(e) => {
                         eprintln!("Failed to apply patch to {}: {}", patch.file_path, e);
@@ -99,26 +140,60 @@ fn main() {
                     }
                 };
 
-                let dest_path = if let Some(ref dest) = move_dest {
-                    if target_path.exists() {
-                        let _ = fs::remove_file(target_path);
-                    }
-                    Path::new(dest)
+                let (dest_path, source_to_remove) = if let Some(dest) = move_dest {
+                    let source = if target_path.exists() && target_path != dest {
+                        Some(target_path)
+                    } else {
+                        None
+                    };
+                    (dest, source)
                 } else {
-                    target_path
+                    (target_path, None)
                 };
 
-                if let Some(parent) = dest_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-
-                fs::write(dest_path, updated_content).unwrap_or_else(|e| {
-                    eprintln!("Failed to write {}: {}", dest_path.display(), e);
-                    process::exit(1);
+                let new_tag = compute_snapshot_tag(&updated_content);
+                staged_actions.push(StagedAction::Write {
+                    dest_path,
+                    content: updated_content,
+                    source_to_remove,
+                    new_tag,
                 });
+            }
 
-                let new_tag = compute_snapshot_tag(&fs::read_to_string(dest_path).unwrap_or_default());
-                println!("Updated: {} (new tag: #{})", dest_path.display(), new_tag);
+            // Phase 2: Atomic commit to disk
+            for (idx, action) in staged_actions.into_iter().enumerate() {
+                match action {
+                    StagedAction::Delete { path, display_path } => {
+                        if path.exists() {
+                            if let Err(e) = fs::remove_file(&path) {
+                                eprintln!("Failed to delete {}: {}", display_path, e);
+                                process::exit(1);
+                            }
+                        }
+                        println!("Deleted: {}", display_path);
+                    }
+                    StagedAction::Write {
+                        dest_path,
+                        content,
+                        source_to_remove,
+                        new_tag,
+                    } => {
+                        if let Err(e) = write_atomic(&dest_path, &content, idx) {
+                            eprintln!("Failed to write {}: {}", dest_path.display(), e);
+                            process::exit(1);
+                        }
+
+                        if let Some(source) = source_to_remove {
+                            let _ = fs::remove_file(source);
+                        }
+
+                        println!(
+                            "Updated: {} (new tag: #{})",
+                            dest_path.display(),
+                            new_tag
+                        );
+                    }
+                }
             }
         }
         "help" | "--help" | "-h" => {

@@ -41,12 +41,31 @@ const CRC_TABLE = (() => {
   return table;
 })();
 
-function runRustHashline(patchText: string, cwd: string): Promise<{ stdout: string; stderr: string; code: number }> {
+function runRustHashline(
+  patchText: string,
+  cwd: string,
+  signal?: AbortSignal
+): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ stdout: "", stderr: "Operation cancelled", code: 1 });
+      return;
+    }
+
     const child = spawn(RUST_BINARY_PATH, ["apply"], {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
     });
+
+    const onAbort = () => {
+      try {
+        child.kill();
+      } catch {}
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     let stdout = "";
     let stderr = "";
@@ -59,10 +78,12 @@ function runRustHashline(patchText: string, cwd: string): Promise<{ stdout: stri
     });
 
     child.on("close", (code) => {
+      if (signal) signal.removeEventListener("abort", onAbort);
       resolve({ stdout, stderr, code: code ?? 1 });
     });
 
     child.on("error", (err) => {
+      if (signal) signal.removeEventListener("abort", onAbort);
       stderr += err.message;
       resolve({ stdout, stderr, code: 1 });
     });
@@ -74,17 +95,27 @@ function runRustHashline(patchText: string, cwd: string): Promise<{ stdout: stri
 
 export async function applyHashlinePatch(
   patchText: string,
-  baseDirectory: string
+  baseDirectory: string,
+  signal?: AbortSignal
 ): Promise<HashlineApplyResult> {
+  if (signal?.aborted) {
+    return {
+      success: false,
+      updatedFiles: [],
+      output: "Operation aborted",
+      error: "Operation aborted",
+    };
+  }
+
   if (fsSync.existsSync(RUST_BINARY_PATH)) {
-    const { stdout, stderr, code } = await runRustHashline(patchText, baseDirectory);
+    const { stdout, stderr, code } = await runRustHashline(patchText, baseDirectory, signal);
     if (code === 0) {
       const updatedFiles: string[] = [];
       for (const line of stdout.split("\n")) {
-        if (line.startsWith("Updated: ")) {
-          const match = line.match(/^Updated: ([^ ]+)/);
-          if (match) updatedFiles.push(match[1]);
-        }
+        const updateMatch = line.match(/^Updated: ([^ ]+)/);
+        if (updateMatch) updatedFiles.push(updateMatch[1]);
+        const delMatch = line.match(/^Deleted: ([^ ]+)/);
+        if (delMatch) updatedFiles.push(delMatch[1]);
       }
       return {
         success: true,
@@ -103,7 +134,7 @@ export async function applyHashlinePatch(
   }
 
   // Pure TypeScript fallback
-  return applyHashlinePatchJs(patchText, baseDirectory);
+  return applyHashlinePatchJs(patchText, baseDirectory, signal);
 }
 
 interface ParsedOp {
@@ -121,82 +152,191 @@ interface ParsedFilePatch {
   ops: ParsedOp[];
 }
 
-async function applyHashlinePatchJs(
+function parseRange(spec: string): [number, number] {
+  const trimmed = spec.trim();
+  if (trimmed.includes(".=")) {
+    const [s, e] = trimmed.split(".=");
+    const start = parseInt(s.trim(), 10);
+    const end = parseInt(e.trim(), 10);
+    if (isNaN(start) || isNaN(end) || start <= 0 || start > end) {
+      throw new Error(`Invalid range syntax: ${spec}`);
+    }
+    return [start, end];
+  }
+  if (trimmed.includes("..")) {
+    const [s, e] = trimmed.split("..");
+    const start = parseInt(s.trim(), 10);
+    const end = parseInt(e.trim(), 10);
+    if (isNaN(start) || isNaN(end) || start <= 0 || start > end) {
+      throw new Error(`Invalid range syntax: ${spec}`);
+    }
+    return [start, end];
+  }
+  const n = parseInt(trimmed, 10);
+  if (isNaN(n) || n <= 0) {
+    throw new Error(`Invalid line number: ${spec}`);
+  }
+  return [n, n];
+}
+
+function validateNoConflicts(ops: ParsedOp[]): void {
+  for (let i = 0; i < ops.length; i++) {
+    for (let j = i + 1; j < ops.length; j++) {
+      const a = ops[i];
+      const b = ops[j];
+
+      const rangeA = (a.type === "range" || a.type === "cut") && a.start && a.end ? [a.start, a.end] : null;
+      const rangeB = (b.type === "range" || b.type === "cut") && b.start && b.end ? [b.start, b.end] : null;
+
+      if (rangeA && rangeB) {
+        if (rangeA[0] <= rangeB[1] && rangeB[0] <= rangeA[1]) {
+          throw new Error(`Overlapping ranges in patch: ${rangeA[0]}..${rangeA[1]} and ${rangeB[0]}..${rangeB[1]}`);
+        }
+      }
+
+      const checkInsert = (r: [number, number], op: ParsedOp) => {
+        if (op.type === "before" && op.target !== undefined && op.target > r[0] && op.target <= r[1]) {
+          throw new Error(`PUT <${op.target} falls inside modified range ${r[0]}..${r[1]}`);
+        }
+        if (op.type === "after" && op.target !== undefined && op.target >= r[0] && op.target < r[1]) {
+          throw new Error(`PUT >${op.target} falls inside modified range ${r[0]}..${r[1]}`);
+        }
+      };
+
+      if (rangeA) checkInsert(rangeA as [number, number], b);
+      if (rangeB) checkInsert(rangeB as [number, number], a);
+    }
+  }
+}
+
+async function writeAtomic(destPath: string, content: string): Promise<void> {
+  const dir = path.dirname(destPath);
+  await fs.mkdir(dir, { recursive: true });
+  const baseName = path.basename(destPath);
+  const tempPath = path.join(
+    dir,
+    `.${baseName}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`
+  );
+  await fs.writeFile(tempPath, content, "utf-8");
+  try {
+    await fs.rename(tempPath, destPath);
+  } catch (err) {
+    await fs.unlink(tempPath).catch(() => {});
+    throw err;
+  }
+}
+
+export async function applyHashlinePatchJs(
   patchText: string,
-  baseDirectory: string
+  baseDirectory: string,
+  signal?: AbortSignal
 ): Promise<HashlineApplyResult> {
+  if (signal?.aborted) {
+    return { success: false, updatedFiles: [], output: "Operation aborted", error: "Operation aborted" };
+  }
+
   const patches: ParsedFilePatch[] = [];
-  const lines = patchText.split("\n").map((l) => l.trimEnd());
+  const lines = patchText.split(/\r?\n/).map((l) => l.trimEnd());
 
   let currentPatch: ParsedFilePatch | null = null;
   let currentOp: ParsedOp | null = null;
+  let inEnvelope = false;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (line === "*** Begin Patch" || line === "*** End Patch") continue;
-
-    if (line.startsWith("[") && line.endsWith("]")) {
-      if (currentOp && currentPatch) currentPatch.ops.push(currentOp);
-      currentOp = null;
-      if (currentPatch) patches.push(currentPatch);
-
-      const inner = line.slice(1, -1).trim();
-      const hashIdx = inner.lastIndexOf("#");
-      let filePath = inner;
-      let expectedTag: string | undefined;
-
-      if (hashIdx !== -1) {
-        filePath = inner.slice(0, hashIdx).trim();
-        expectedTag = inner.slice(hashIdx + 1).trim();
+  try {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line === "*** Begin Patch") {
+        inEnvelope = true;
+        continue;
+      }
+      if (line === "*** End Patch") {
+        break;
+      }
+      if (!inEnvelope && !line.startsWith("[")) {
+        continue;
       }
 
-      currentPatch = { filePath, expectedTag, ops: [] };
-      continue;
-    }
+      if (line.startsWith("[") && line.endsWith("]")) {
+        if (currentOp && currentPatch) currentPatch.ops.push(currentOp);
+        currentOp = null;
+        if (currentPatch) patches.push(currentPatch);
 
-    if (line.startsWith("PUT ") || line.startsWith("CUT ") || line === "REM" || line.startsWith("MV ")) {
-      if (currentOp && currentPatch) currentPatch.ops.push(currentOp);
-      currentOp = null;
+        const inner = line.slice(1, -1).trim();
+        const hashIdx = inner.lastIndexOf("#");
+        let filePath = inner;
+        let expectedTag: string | undefined;
 
-      if (line === "REM") {
-        currentOp = { type: "remove" };
-      } else if (line.startsWith("MV ")) {
-        currentOp = { type: "move", dest: line.slice(3).trim() };
-      } else if (line.startsWith("CUT ")) {
-        const spec = line.slice(4).trim();
-        const [start, end] = parseRange(spec);
-        currentOp = { type: "cut", start, end };
-      } else if (line.startsWith("PUT ")) {
-        let spec = line.slice(4).replace(/:$/, "").trim();
-        if (spec.startsWith("<")) {
-          currentOp = { type: "before", target: parseInt(spec.slice(1).trim(), 10), body: [] };
-        } else if (spec.startsWith(">")) {
-          const rest = spec.slice(1).trim();
-          if (rest === "$") {
-            currentOp = { type: "append", body: [] };
-          } else {
-            currentOp = { type: "after", target: parseInt(rest, 10), body: [] };
+        if (hashIdx !== -1) {
+          filePath = inner.slice(0, hashIdx).trim();
+          expectedTag = inner.slice(hashIdx + 1).trim();
+        }
+
+        if (!filePath) {
+          return { success: false, updatedFiles: [], output: `Invalid header: ${line}`, error: "Invalid header" };
+        }
+
+        currentPatch = { filePath, expectedTag, ops: [] };
+        continue;
+      }
+
+      if (line.startsWith("PUT ") || line.startsWith("CUT ") || line === "REM" || line.startsWith("MV ")) {
+        if (currentOp && currentPatch) currentPatch.ops.push(currentOp);
+        currentOp = null;
+
+        if (line === "REM") {
+          currentOp = { type: "remove" };
+        } else if (line.startsWith("MV ")) {
+          const dest = line.slice(3).trim();
+          if (!dest) {
+            return { success: false, updatedFiles: [], output: `Invalid MV op: ${line}`, error: "Invalid MV op" };
           }
-        } else {
+          currentOp = { type: "move", dest };
+        } else if (line.startsWith("CUT ")) {
+          const spec = line.slice(4).trim();
           const [start, end] = parseRange(spec);
-          currentOp = { type: "range", start, end, body: [] };
+          currentOp = { type: "cut", start, end };
+        } else if (line.startsWith("PUT ")) {
+          const spec = line.slice(4).replace(/:$/, "").trim();
+          if (spec.startsWith("<")) {
+            const target = parseInt(spec.slice(1).trim(), 10);
+            if (isNaN(target) || target <= 0) {
+              return { success: false, updatedFiles: [], output: `Invalid PUT < op: ${line}`, error: "Invalid op" };
+            }
+            currentOp = { type: "before", target, body: [] };
+          } else if (spec.startsWith(">")) {
+            const rest = spec.slice(1).trim();
+            if (rest === "$") {
+              currentOp = { type: "append", body: [] };
+            } else {
+              const target = parseInt(rest, 10);
+              if (isNaN(target) || target < 0) {
+                return { success: false, updatedFiles: [], output: `Invalid PUT > op: ${line}`, error: "Invalid op" };
+              }
+              currentOp = { type: "after", target, body: [] };
+            }
+          } else {
+            const [start, end] = parseRange(spec);
+            currentOp = { type: "range", start, end, body: [] };
+          }
+        }
+        continue;
+      }
+
+      if (lines[i].startsWith("+")) {
+        if (currentOp && currentOp.body) {
+          currentOp.body.push(lines[i].slice(1));
+        } else {
+          return {
+            success: false,
+            updatedFiles: [],
+            output: `Encountered '+' line without active PUT operation: ${lines[i]}`,
+            error: "Invalid patch format",
+          };
         }
       }
-      continue;
     }
-
-    if (lines[i].startsWith("+")) {
-      if (currentOp && currentOp.body) {
-        currentOp.body.push(lines[i].slice(1));
-      } else {
-        return {
-          success: false,
-          updatedFiles: [],
-          output: `Encountered '+' line without active PUT operation: ${lines[i]}`,
-          error: "Invalid patch format",
-        };
-      }
-    }
+  } catch (err: any) {
+    return { success: false, updatedFiles: [], output: err.message, error: err.message };
   }
 
   if (currentOp && currentPatch) currentPatch.ops.push(currentOp);
@@ -206,9 +346,18 @@ async function applyHashlinePatchJs(
     return { success: false, updatedFiles: [], output: "Empty patch", error: "Empty patch" };
   }
 
-  const updatedFiles: string[] = [];
+  type StagedItem =
+    | { type: "delete"; absPath: string; relPath: string }
+    | { type: "write"; destPath: string; content: string; sourceToRemove?: string; relPath: string; newTag: string };
 
+  const staged: StagedItem[] = [];
+
+  // Phase 1: Pre-validation of all files before modifying anything on disk
   for (const patch of patches) {
+    if (signal?.aborted) {
+      return { success: false, updatedFiles: [], output: "Operation aborted", error: "Operation aborted" };
+    }
+
     const resolvedPath = path.isAbsolute(patch.filePath)
       ? patch.filePath
       : path.resolve(baseDirectory, patch.filePath);
@@ -225,65 +374,161 @@ async function applyHashlinePatchJs(
       if (patch.expectedTag.toLowerCase() !== actualTag.toLowerCase()) {
         return {
           success: false,
-          updatedFiles,
+          updatedFiles: [],
           output: `Snapshot tag mismatch on ${patch.filePath}: expected #${patch.expectedTag}, but file on disk has #${actualTag}. Please re-read file before patching.`,
           error: "Snapshot tag mismatch",
         };
       }
     }
 
-    let fileLines = content.split("\n");
+    let shouldRemove = false;
+    let moveDest: string | undefined;
+
+    for (const op of patch.ops) {
+      if (op.type === "remove") shouldRemove = true;
+      if (op.type === "move" && op.dest) moveDest = op.dest;
+    }
+
+    if (shouldRemove) {
+      staged.push({ type: "delete", absPath: resolvedPath, relPath: patch.filePath });
+      continue;
+    }
+
+    try {
+      validateNoConflicts(patch.ops);
+    } catch (err: any) {
+      return { success: false, updatedFiles: [], output: err.message, error: err.message };
+    }
+
+    const isCrlf = content.includes("\r\n");
+    const lineSep = isCrlf ? "\r\n" : "\n";
+    const hadTrailingNewline = content.endsWith("\n");
+    const isInitiallyEmpty = content.length === 0;
+
+    let fileLines: string[] = isInitiallyEmpty
+      ? []
+      : (content.endsWith("\n") ? content.slice(0, -1) : content).split(/\r?\n/);
+
     const sortedOps = [...patch.ops].sort((a, b) => {
-      const lineA = a.target ?? a.start ?? 0;
-      const lineB = b.target ?? b.start ?? 0;
-      return lineB - lineA;
+      const keyA = opKey(a);
+      const keyB = opKey(b);
+      return keyB[0] - keyA[0] || keyB[1] - keyA[1];
     });
 
     for (const op of sortedOps) {
       if (op.type === "append" && op.body) {
         fileLines.push(...op.body);
       } else if (op.type === "after" && op.target !== undefined && op.body) {
+        if (op.target > fileLines.length) {
+          return {
+            success: false,
+            updatedFiles: [],
+            output: `Line ${op.target} out of bounds (file has ${fileLines.length} lines)`,
+            error: "Line out of bounds",
+          };
+        }
         fileLines.splice(op.target, 0, ...op.body);
       } else if (op.type === "before" && op.target !== undefined && op.body) {
-        const idx = Math.max(0, op.target - 1);
-        fileLines.splice(idx, 0, ...op.body);
+        if (op.target === 0 || op.target > fileLines.length + 1) {
+          return {
+            success: false,
+            updatedFiles: [],
+            output: `Line ${op.target} out of bounds (file has ${fileLines.length} lines)`,
+            error: "Line out of bounds",
+          };
+        }
+        fileLines.splice(op.target - 1, 0, ...op.body);
       } else if (op.type === "range" && op.start !== undefined && op.end !== undefined && op.body) {
-        const startIdx = op.start - 1;
-        const count = op.end - op.start + 1;
-        fileLines.splice(startIdx, count, ...op.body);
+        if (fileLines.length === 0 && op.start === 1 && op.end === 1) {
+          fileLines.push(...op.body);
+          continue;
+        }
+        if (op.start === 0 || op.start > op.end || op.end > fileLines.length) {
+          return {
+            success: false,
+            updatedFiles: [],
+            output: `Invalid line range: ${op.start}..${op.end}`,
+            error: "Invalid line range",
+          };
+        }
+        fileLines.splice(op.start - 1, op.end - op.start + 1, ...op.body);
       } else if (op.type === "cut" && op.start !== undefined && op.end !== undefined) {
-        const startIdx = op.start - 1;
-        const count = op.end - op.start + 1;
-        fileLines.splice(startIdx, count);
+        if (op.start === 0 || op.start > op.end || op.end > fileLines.length) {
+          return {
+            success: false,
+            updatedFiles: [],
+            output: `Invalid line range: ${op.start}..${op.end}`,
+            error: "Invalid line range",
+          };
+        }
+        fileLines.splice(op.start - 1, op.end - op.start + 1);
       }
     }
 
-    let nextContent = fileLines.join("\n");
-    if (content.endsWith("\n") && !nextContent.endsWith("\n")) {
-      nextContent += "\n";
+    let nextContent = fileLines.join(lineSep);
+    if (nextContent.length > 0 && (hadTrailingNewline || isInitiallyEmpty)) {
+      nextContent += lineSep;
     }
 
-    await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
-    await fs.writeFile(resolvedPath, nextContent, "utf-8");
-    updatedFiles.push(resolvedPath);
+    const destResolved = moveDest
+      ? path.isAbsolute(moveDest)
+        ? moveDest
+        : path.resolve(baseDirectory, moveDest)
+      : resolvedPath;
+
+    const sourceToRemove = moveDest && destResolved !== resolvedPath ? resolvedPath : undefined;
+    const newTag = computeSnapshotTag(nextContent);
+
+    staged.push({
+      type: "write",
+      destPath: destResolved,
+      content: nextContent,
+      sourceToRemove,
+      relPath: moveDest ?? patch.filePath,
+      newTag,
+    });
+  }
+
+  // Phase 2: Atomic commit
+  const updatedFiles: string[] = [];
+  const logLines: string[] = [];
+
+  for (const item of staged) {
+    if (item.type === "delete") {
+      try {
+        await fs.unlink(item.absPath);
+        updatedFiles.push(item.absPath);
+        logLines.push(`Deleted: ${item.relPath}`);
+      } catch {}
+    } else {
+      await writeAtomic(item.destPath, item.content);
+      if (item.sourceToRemove) {
+        await fs.unlink(item.sourceToRemove).catch(() => {});
+      }
+      updatedFiles.push(item.destPath);
+      logLines.push(`Updated: ${item.relPath} (new tag: #${item.newTag})`);
+    }
   }
 
   return {
     success: true,
     updatedFiles,
-    output: `Successfully applied hashline edits to: ${updatedFiles.join(", ")}`,
+    output: logLines.join("\n"),
   };
 }
 
-function parseRange(spec: string): [number, number] {
-  if (spec.includes(".=")) {
-    const [s, e] = spec.split(".=");
-    return [parseInt(s, 10), parseInt(e, 10)];
+function opKey(op: ParsedOp): [number, number] {
+  switch (op.type) {
+    case "append":
+      return [Number.MAX_SAFE_INTEGER, 3];
+    case "after":
+      return [op.target ?? 0, 2];
+    case "range":
+    case "cut":
+      return [Math.max(0, (op.start ?? 1) - 1), 1];
+    case "before":
+      return [Math.max(0, (op.target ?? 1) - 1), 0];
+    default:
+      return [0, 0];
   }
-  if (spec.includes("..")) {
-    const [s, e] = spec.split("..");
-    return [parseInt(s, 10), parseInt(e, 10)];
-  }
-  const n = parseInt(spec, 10);
-  return [n, n];
 }

@@ -37,7 +37,7 @@ pub struct FilePatch {
     pub ops: Vec<HashlineOp>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub enum HashlineError {
     EmptyPatch,
     InvalidHeader(String),
@@ -45,6 +45,8 @@ pub enum HashlineError {
     TagMismatch { expected: String, actual: String },
     LineOutOfBounds { line: usize, total_lines: usize },
     InvalidRange { start: usize, end: usize },
+    OverlappingOperations(String),
+    IoError(String),
 }
 
 impl fmt::Display for HashlineError {
@@ -54,7 +56,11 @@ impl fmt::Display for HashlineError {
             Self::InvalidHeader(h) => write!(f, "Invalid patch header: {}", h),
             Self::InvalidOp(o) => write!(f, "Invalid hashline operation: {}", o),
             Self::TagMismatch { expected, actual } => {
-                write!(f, "Snapshot tag mismatch: expected #{}, but file content has #{}", expected, actual)
+                write!(
+                    f,
+                    "Snapshot tag mismatch: expected #{}, but file content has #{}",
+                    expected, actual
+                )
             }
             Self::LineOutOfBounds { line, total_lines } => {
                 write!(f, "Line {} out of bounds (file has {} lines)", line, total_lines)
@@ -62,13 +68,17 @@ impl fmt::Display for HashlineError {
             Self::InvalidRange { start, end } => {
                 write!(f, "Invalid line range: {}..{}", start, end)
             }
+            Self::OverlappingOperations(msg) => {
+                write!(f, "Overlapping operations in patch: {}", msg)
+            }
+            Self::IoError(msg) => write!(f, "I/O error: {}", msg),
         }
     }
 }
 
 impl std::error::Error for HashlineError {}
 
-/// Compute 4-hex snapshot tag for file content.
+/// Compute 4-hex snapshot tag for file content (CRC32 lower 16 bits).
 pub fn compute_snapshot_tag(content: &str) -> String {
     let mut hasher = Hasher::new();
     hasher.update(content.as_bytes());
@@ -128,6 +138,10 @@ pub fn parse_patch(patch_text: &str) -> Result<Vec<FilePatch>, HashlineError> {
                 (inner.trim().to_string(), None)
             };
 
+            if file_path.is_empty() {
+                return Err(HashlineError::InvalidHeader(line.to_string()));
+            }
+
             current_patch = Some(FilePatch {
                 file_path,
                 expected_tag,
@@ -138,7 +152,11 @@ pub fn parse_patch(patch_text: &str) -> Result<Vec<FilePatch>, HashlineError> {
         }
 
         // Check operations
-        if line.starts_with("PUT ") || line.starts_with("CUT ") || line == "REM" || line.starts_with("MV ") {
+        if line.starts_with("PUT ")
+            || line.starts_with("CUT ")
+            || line == "REM"
+            || line.starts_with("MV ")
+        {
             if let Some(op) = current_op.take() {
                 if let Some(p) = current_patch.as_mut() {
                     p.ops.push(op);
@@ -148,9 +166,11 @@ pub fn parse_patch(patch_text: &str) -> Result<Vec<FilePatch>, HashlineError> {
             if line == "REM" {
                 current_op = Some(HashlineOp::RemoveFile);
             } else if let Some(dest) = line.strip_prefix("MV ") {
-                current_op = Some(HashlineOp::MoveFile {
-                    dest: dest.trim().to_string(),
-                });
+                let destination = dest.trim().to_string();
+                if destination.is_empty() {
+                    return Err(HashlineError::InvalidOp(line.to_string()));
+                }
+                current_op = Some(HashlineOp::MoveFile { dest: destination });
             } else if let Some(cut_spec) = line.strip_prefix("CUT ") {
                 let range = parse_line_range(cut_spec.trim())?;
                 current_op = Some(HashlineOp::CutRange {
@@ -159,18 +179,21 @@ pub fn parse_patch(patch_text: &str) -> Result<Vec<FilePatch>, HashlineError> {
                 });
             } else if let Some(put_spec) = line.strip_prefix("PUT ") {
                 let spec = put_spec.trim_end_matches(':').trim();
-                if spec.starts_with('<') {
-                    let target = spec[1..]
+                if let Some(stripped) = spec.strip_prefix('<') {
+                    let target = stripped
                         .trim()
                         .parse::<usize>()
                         .map_err(|_| HashlineError::InvalidOp(line.to_string()))?;
+                    if target == 0 {
+                        return Err(HashlineError::InvalidOp(line.to_string()));
+                    }
                     current_op = Some(HashlineOp::PutBefore {
                         target,
                         body: Vec::new(),
                     });
-                } else if spec.starts_with('>') {
-                    let rest = &spec[1..].trim();
-                    if *rest == "$" {
+                } else if let Some(stripped) = spec.strip_prefix('>') {
+                    let rest = stripped.trim();
+                    if rest == "$" {
                         current_op = Some(HashlineOp::PutAppend { body: Vec::new() });
                     } else {
                         let target = rest
@@ -235,20 +258,105 @@ pub fn parse_patch(patch_text: &str) -> Result<Vec<FilePatch>, HashlineError> {
 }
 
 fn parse_line_range(spec: &str) -> Result<(usize, usize), HashlineError> {
-    // Accepts forms: "3.=5", "3..5", "3-5", "3"
     let spec = spec.trim();
     if let Some((s, e)) = spec.split_once(".=") {
         let start = s.trim().parse::<usize>().map_err(|_| HashlineError::InvalidOp(spec.to_string()))?;
         let end = e.trim().parse::<usize>().map_err(|_| HashlineError::InvalidOp(spec.to_string()))?;
+        if start == 0 || start > end {
+            return Err(HashlineError::InvalidRange { start, end });
+        }
         Ok((start, end))
     } else if let Some((s, e)) = spec.split_once("..") {
         let start = s.trim().parse::<usize>().map_err(|_| HashlineError::InvalidOp(spec.to_string()))?;
         let end = e.trim().parse::<usize>().map_err(|_| HashlineError::InvalidOp(spec.to_string()))?;
+        if start == 0 || start > end {
+            return Err(HashlineError::InvalidRange { start, end });
+        }
         Ok((start, end))
     } else if let Ok(single) = spec.parse::<usize>() {
+        if single == 0 {
+            return Err(HashlineError::InvalidRange { start: 0, end: 0 });
+        }
         Ok((single, single))
     } else {
         Err(HashlineError::InvalidOp(format!("Invalid range syntax: {}", spec)))
+    }
+}
+
+/// Check that operations within a single file patch do not conflict or overlap.
+pub fn validate_no_conflicts(ops: &[HashlineOp]) -> Result<(), HashlineError> {
+    for i in 0..ops.len() {
+        for j in (i + 1)..ops.len() {
+            let op_a = &ops[i];
+            let op_b = &ops[j];
+
+            let range_a = match op_a {
+                HashlineOp::PutRange { start, end, .. } | HashlineOp::CutRange { start, end } => {
+                    Some((*start, *end))
+                }
+                _ => None,
+            };
+            let range_b = match op_b {
+                HashlineOp::PutRange { start, end, .. } | HashlineOp::CutRange { start, end } => {
+                    Some((*start, *end))
+                }
+                _ => None,
+            };
+
+            // Range-Range overlap check
+            if let (Some((s1, e1)), Some((s2, e2))) = (range_a, range_b) {
+                if s1 <= e2 && s2 <= e1 {
+                    return Err(HashlineError::OverlappingOperations(format!(
+                        "Ranges {}..{} and {}..{} overlap",
+                        s1, e1, s2, e2
+                    )));
+                }
+            }
+
+            // Range-Insert check
+            let check_insert = |range: (usize, usize), op: &HashlineOp| -> Result<(), HashlineError> {
+                let (s, e) = range;
+                match op {
+                    HashlineOp::PutBefore { target, .. } => {
+                        if *target > s && *target <= e {
+                            return Err(HashlineError::OverlappingOperations(format!(
+                                "PUT <{} falls inside modified range {}..{}",
+                                target, s, e
+                            )));
+                        }
+                    }
+                    HashlineOp::PutAfter { target, .. } => {
+                        if *target >= s && *target < e {
+                            return Err(HashlineError::OverlappingOperations(format!(
+                                "PUT >{} falls inside modified range {}..{}",
+                                target, s, e
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            };
+
+            if let Some(ra) = range_a {
+                check_insert(ra, op_b)?;
+            }
+            if let Some(rb) = range_b {
+                check_insert(rb, op_a)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn op_sort_key(op: &HashlineOp) -> (usize, u8) {
+    match op {
+        HashlineOp::PutAppend { .. } => (usize::MAX, 3),
+        HashlineOp::PutAfter { target, .. } => (*target, 2),
+        HashlineOp::PutRange { start, .. } => (start.saturating_sub(1), 1),
+        HashlineOp::CutRange { start, .. } => (start.saturating_sub(1), 1),
+        HashlineOp::PutBefore { target, .. } => (target.saturating_sub(1), 0),
+        HashlineOp::MoveFile { .. } | HashlineOp::RemoveFile => (0, 0),
     }
 }
 
@@ -265,20 +373,27 @@ pub fn apply_patch_to_content(content: &str, patch: &FilePatch) -> Result<String
         }
     }
 
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    // 2. Validate conflict freedom
+    validate_no_conflicts(&patch.ops)?;
+
+    let is_crlf = content.contains("\r\n");
+    let line_sep = if is_crlf { "\r\n" } else { "\n" };
+    let had_trailing_newline = content.ends_with('\n');
+    let is_empty_initially = content.is_empty();
+
+    let mut lines: Vec<String> = if is_empty_initially {
+        Vec::new()
+    } else {
+        content.lines().map(|l| l.to_string()).collect()
+    };
 
     // Sort operations from highest line number to lowest so line indices stay stable
-    // when replacing/inserting/cutting
     let mut sorted_ops = patch.ops.clone();
-    sorted_ops.sort_by_key(|op| match op {
-        HashlineOp::PutAppend { .. } => usize::MAX,
-        HashlineOp::PutAfter { target, .. } => *target * 2 + 1,
-        HashlineOp::PutRange { start, .. } => *start * 2,
-        HashlineOp::PutBefore { target, .. } => *target * 2,
-        HashlineOp::CutRange { start, .. } => *start * 2,
-        HashlineOp::MoveFile { .. } | HashlineOp::RemoveFile => 0,
+    sorted_ops.sort_by(|a, b| {
+        let (pos_a, prio_a) = op_sort_key(a);
+        let (pos_b, prio_b) = op_sort_key(b);
+        pos_b.cmp(&pos_a).then_with(|| prio_b.cmp(&prio_a))
     });
-    sorted_ops.reverse();
 
     for op in sorted_ops {
         match op {
@@ -309,14 +424,17 @@ pub fn apply_patch_to_content(content: &str, patch: &FilePatch) -> Result<String
                 }
             }
             HashlineOp::PutRange { start, end, body } => {
+                // Special case: allow PUT 1 or PUT 1.=1 on empty file
+                if lines.is_empty() && start == 1 && end == 1 {
+                    lines.extend(body);
+                    continue;
+                }
                 if start == 0 || start > end || end > lines.len() {
                     return Err(HashlineError::InvalidRange { start, end });
                 }
-                // Drain the range [start-1 .. end]
                 let start_idx = start - 1;
                 let remove_count = end - start + 1;
                 lines.drain(start_idx..start_idx + remove_count);
-                // Splice new body
                 for (idx, body_line) in body.into_iter().enumerate() {
                     lines.insert(start_idx + idx, body_line);
                 }
@@ -333,9 +451,9 @@ pub fn apply_patch_to_content(content: &str, patch: &FilePatch) -> Result<String
         }
     }
 
-    let mut result = lines.join("\n");
-    if content.ends_with('\n') && !result.ends_with('\n') {
-        result.push('\n');
+    let mut result = lines.join(line_sep);
+    if !result.is_empty() && (had_trailing_newline || is_empty_initially) {
+        result.push_str(line_sep);
     }
     Ok(result)
 }
@@ -353,6 +471,7 @@ mod tests {
         assert_eq!(tag1.len(), 4);
         assert_eq!(tag1, tag2);
         assert_ne!(tag1, tag3);
+        assert_eq!(compute_snapshot_tag(""), "0000");
     }
 
     #[test]
@@ -408,6 +527,50 @@ mod tests {
         let updated = apply_patch_to_content(initial, &patches[0]).expect("apply failed");
 
         assert_eq!(updated, "line 1\nline 4\n");
+    }
+
+    #[test]
+    fn test_empty_file_creation() {
+        let initial = "";
+        let patch_text = "*** Begin Patch\n[newfile.txt#0000]\nPUT 1:\n+first line\n+second line\n*** End Patch";
+
+        let patches = parse_patch(patch_text).expect("parse failed");
+        let updated = apply_patch_to_content(initial, &patches[0]).expect("apply failed");
+
+        assert_eq!(updated, "first line\nsecond line\n");
+    }
+
+    #[test]
+    fn test_preserves_crlf_line_endings() {
+        let initial = "line1\r\nline2\r\nline3\r\n";
+        let tag = compute_snapshot_tag(initial);
+        let patch_text = format!(
+            "*** Begin Patch\n[file.txt#{}]\nPUT 2.=2:\n+replaced\n*** End Patch",
+            tag
+        );
+
+        let patches = parse_patch(&patch_text).expect("parse failed");
+        let updated = apply_patch_to_content(initial, &patches[0]).expect("apply failed");
+
+        assert_eq!(updated, "line1\r\nreplaced\r\nline3\r\n");
+    }
+
+    #[test]
+    fn test_rejects_overlapping_ranges() {
+        let initial = "a\nb\nc\nd\ne\n";
+        let tag = compute_snapshot_tag(initial);
+        let patch_text = format!(
+            "*** Begin Patch\n[file.txt#{}]\nPUT 2.=4:\n+x\nCUT 3.=5\n*** End Patch",
+            tag
+        );
+
+        let patches = parse_patch(&patch_text).expect("parse failed");
+        let err = apply_patch_to_content(initial, &patches[0]).unwrap_err();
+
+        match err {
+            HashlineError::OverlappingOperations(_) => {}
+            _ => panic!("Expected OverlappingOperations error, got: {:?}", err),
+        }
     }
 
     #[test]

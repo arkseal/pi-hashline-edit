@@ -24,6 +24,20 @@ describe("ast-edit tool", () => {
     expect(executeAstEdit({ pattern: "foo", rewrite: "" }, tempDir)).rejects.toThrow("rewrite is required");
   });
 
+  it("handles AbortSignal cancellation", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    const result = await executeAstEdit(
+      { pattern: "console.log($A)", rewrite: "logger.info($A)" },
+      tempDir,
+      controller.signal
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.output).toContain("cancelled");
+  });
+
   it("performs structural transformation on code files", async () => {
     const result = await executeAstEdit(
       {
