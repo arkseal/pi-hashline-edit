@@ -198,6 +198,62 @@ describe("hashline editing engine", () => {
     expect(destContent).toBe("moved and updated\n");
   });
 
+  it("refuses to edit symlinks directly to prevent replacing or corrupting symlink targets", async () => {
+    const realFile = path.join(tempDir, "real.txt");
+    const symlinkFile = path.join(tempDir, "link.txt");
+    await fs.writeFile(realFile, "target content\n");
+    await fs.symlink(realFile, symlinkFile);
+
+    const tag = computeSnapshotTag("target content\n");
+    const patch = `*** Begin Patch\n[${symlinkFile}#${tag}]\nPUT 1.=1:\n+new content\n*** End Patch`;
+
+    const result = await applyHashlinePatch(patch, tempDir);
+    expect(result.success).toBe(false);
+    expect(result.output).toContain("Refusing to edit symlink");
+
+    // Real file and symlink must remain intact
+    const stat = await fs.lstat(symlinkFile);
+    expect(stat.isSymbolicLink()).toBe(true);
+    expect(await fs.readFile(realFile, "utf-8")).toBe("target content\n");
+  });
+
+  it("preserves Unix file permissions across atomic edits", async () => {
+    const scriptFile = path.join(tempDir, "script.sh");
+    await fs.writeFile(scriptFile, "#!/bin/sh\necho hello\n", { mode: 0o755 });
+
+    const tag = computeSnapshotTag("#!/bin/sh\necho hello\n");
+    const patch = `*** Begin Patch\n[${scriptFile}#${tag}]\nPUT 2.=2:\n+echo world\n*** End Patch`;
+
+    const result = await applyHashlinePatch(patch, tempDir);
+    expect(result.success).toBe(true);
+
+    const stat = await fs.stat(scriptFile);
+    expect(stat.mode & 0o777).toBe(0o755);
+    expect(await fs.readFile(scriptFile, "utf-8")).toBe("#!/bin/sh\necho world\n");
+  });
+
+  it("rejects multi-file alias collision targeting the same file under different paths", async () => {
+    const targetFile = path.join(tempDir, "target.txt");
+    await fs.writeFile(targetFile, "line 1\n");
+    const tag = computeSnapshotTag("line 1\n");
+
+    const aliasPath = path.join(tempDir, "./target.txt");
+    const patch = [
+      "*** Begin Patch",
+      `[${targetFile}#${tag}]`,
+      "PUT 1.=1:",
+      "+first edit",
+      `[${aliasPath}#${tag}]`,
+      "PUT 1.=1:",
+      "+second edit",
+      "*** End Patch",
+    ].join("\n");
+
+    const result = await applyHashlinePatch(patch, tempDir);
+    expect(result.success).toBe(false);
+    expect(result.output).toContain("Duplicate target file");
+  });
+
   it("handles cancellation via AbortSignal", async () => {
     const controller = new AbortController();
     controller.abort();

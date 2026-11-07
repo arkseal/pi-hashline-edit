@@ -41,6 +41,20 @@ Uses `ast-grep` for syntax-aware code modifications without fragile regexes:
 }
 ```
 
+### Prerequisites
+`ast_edit` requires `ast-grep` to be installed locally or globally (no implicit network downloads):
+```bash
+npm install -g @ast-grep/cli
+# or
+cargo install ast-grep --locked
+```
+
+## Safety & Concurrency
+- **File Mutation Queue:** Participates in Pi's `withFileMutationQueue()` to serialize multi-tool file operations with built-in `edit` and `write`.
+- **Symlink Protection:** Refuses direct edits to symlinks to prevent accidental redirection or replacing symlinks with regular files.
+- **Atomic Two-Phase Commits:** Multi-file patches validate all snapshot tags and ranges before any disk modifications, staging atomic writes with original Unix mode preservation.
+- **Multi-File Alias Prevention:** Detects duplicate canonical paths in the same transaction to prevent corrupting overlapping targets.
+
 ## Rust Engine
 
 The core hashline parser and line-replacement engine is written in Rust under `crates/hashline`.

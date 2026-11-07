@@ -88,9 +88,9 @@ export async function executeAstEdit(
       };
     }
 
-    // If direct binary not found, fallback to npx @ast-grep/cli
+    // Try locally installed ast-grep via npx without network downloads (--no-install)
     try {
-      const { stdout, stderr } = await execFileAsync("npx", ["--yes", "@ast-grep/cli", ...args], execOptions);
+      const { stdout, stderr } = await execFileAsync("npx", ["--no-install", "ast-grep", ...args], execOptions);
       const out = [stdout, stderr].filter(Boolean).join("\n").trim();
       return {
         success: true,
@@ -104,12 +104,12 @@ export async function executeAstEdit(
           rewrite: params.rewrite,
         },
       };
-    } catch (fallbackErr: any) {
-      const message =
-        fallbackErr.stderr || fallbackErr.stdout || fallbackErr.message || err.message || "Unknown error";
+    } catch {
+      // Return clear error without attempting unpinned network download
       return {
         success: false,
-        output: `ast_edit failed: ${message.trim()}`,
+        output:
+          "ast_edit failed: ast-grep binary not found in PATH or local dependencies. Please install ast-grep as an explicit prerequisite (e.g. 'npm install -g @ast-grep/cli' or 'cargo install ast-grep --locked').",
         details: {
           pattern: params.pattern,
           rewrite: params.rewrite,

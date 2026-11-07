@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as fsSync from "node:fs";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
+import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 
 const RUST_BINARY_PATH = path.resolve(
   import.meta.dirname ?? path.dirname(new URL(import.meta.url).pathname),
@@ -93,7 +94,90 @@ function runRustHashline(
   });
 }
 
+/**
+ * Resolve target files to canonical absolute paths and detect multi-file aliases.
+ */
+async function getPatchLockPaths(
+  patchText: string,
+  baseDirectory: string
+): Promise<{ lockPaths: string[]; duplicateError?: string }> {
+  const rawPaths = new Set<string>();
+  let currentFile: string | undefined;
+
+  for (const line of patchText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      const inner = trimmed.slice(1, -1).trim();
+      const hashIndex = inner.lastIndexOf("#");
+      currentFile = hashIndex >= 0 ? inner.slice(0, hashIndex).trim() : inner.trim();
+      if (currentFile) rawPaths.add(currentFile);
+      continue;
+    }
+    if (currentFile && trimmed.startsWith("MV ")) {
+      const dest = trimmed.slice(3).trim();
+      if (dest) rawPaths.add(dest);
+    }
+  }
+
+  const canonicalMap = new Map<string, string>();
+  const lockPaths: string[] = [];
+
+  for (const raw of rawPaths) {
+    const resolved = path.isAbsolute(raw) ? raw : path.resolve(baseDirectory, raw);
+    let canon = resolved;
+    try {
+      canon = await fs.realpath(resolved);
+    } catch {
+      const parent = path.dirname(resolved);
+      try {
+        canon = path.join(await fs.realpath(parent), path.basename(resolved));
+      } catch {
+        canon = path.normalize(resolved);
+      }
+    }
+
+    if (canonicalMap.has(canon)) {
+      return {
+        lockPaths: [],
+        duplicateError: `Duplicate target file in patch: '${raw}' aliases '${canonicalMap.get(canon)}'`,
+      };
+    }
+    canonicalMap.set(canon, raw);
+    lockPaths.push(canon);
+  }
+
+  // Sort paths deterministically to prevent deadlocks across concurrent tool calls
+  lockPaths.sort();
+  return { lockPaths };
+}
+
 export async function applyHashlinePatch(
+  patchText: string,
+  baseDirectory: string,
+  signal?: AbortSignal
+): Promise<HashlineApplyResult> {
+  const { lockPaths, duplicateError } = await getPatchLockPaths(patchText, baseDirectory);
+  if (duplicateError) {
+    return {
+      success: false,
+      updatedFiles: [],
+      output: duplicateError,
+      error: "Duplicate target file",
+    };
+  }
+
+  // Acquire locks sequentially through withFileMutationQueue to integrate with built-in edit/write
+  const runWithLocks = (index: number): Promise<HashlineApplyResult> => {
+    if (index >= lockPaths.length) {
+      return applyHashlinePatchCore(patchText, baseDirectory, signal);
+    }
+    return withFileMutationQueue(lockPaths[index], () => runWithLocks(index + 1));
+  };
+
+  return runWithLocks(0);
+}
+
+async function applyHashlinePatchCore(
   patchText: string,
   baseDirectory: string,
   signal?: AbortSignal
@@ -209,7 +293,7 @@ function validateNoConflicts(ops: ParsedOp[]): void {
   }
 }
 
-async function writeAtomic(destPath: string, content: string): Promise<void> {
+async function writeAtomic(destPath: string, content: string, mode?: number): Promise<void> {
   const dir = path.dirname(destPath);
   await fs.mkdir(dir, { recursive: true });
   const baseName = path.basename(destPath);
@@ -217,7 +301,7 @@ async function writeAtomic(destPath: string, content: string): Promise<void> {
     dir,
     `.${baseName}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`
   );
-  await fs.writeFile(tempPath, content, "utf-8");
+  await fs.writeFile(tempPath, content, { encoding: "utf-8", mode: mode ?? 0o666 });
   try {
     await fs.rename(tempPath, destPath);
   } catch (err) {
@@ -346,9 +430,38 @@ export async function applyHashlinePatchJs(
     return { success: false, updatedFiles: [], output: "Empty patch", error: "Empty patch" };
   }
 
+  // Check for duplicate target file aliases within the same patch envelope
+  const aliasMap = new Map<string, string>();
+  for (const patch of patches) {
+    const resolvedPath = path.isAbsolute(patch.filePath)
+      ? patch.filePath
+      : path.resolve(baseDirectory, patch.filePath);
+    let canon = resolvedPath;
+    try {
+      canon = await fs.realpath(resolvedPath);
+    } catch {
+      const parent = path.dirname(resolvedPath);
+      try {
+        canon = path.join(await fs.realpath(parent), path.basename(resolvedPath));
+      } catch {
+        canon = path.normalize(resolvedPath);
+      }
+    }
+
+    if (aliasMap.has(canon)) {
+      return {
+        success: false,
+        updatedFiles: [],
+        output: `Duplicate target file in patch: '${patch.filePath}' aliases '${aliasMap.get(canon)}'`,
+        error: "Duplicate target file",
+      };
+    }
+    aliasMap.set(canon, patch.filePath);
+  }
+
   type StagedItem =
     | { type: "delete"; absPath: string; relPath: string }
-    | { type: "write"; destPath: string; content: string; sourceToRemove?: string; relPath: string; newTag: string };
+    | { type: "write"; destPath: string; content: string; sourceToRemove?: string; relPath: string; newTag: string; mode?: number };
 
   const staged: StagedItem[] = [];
 
@@ -363,10 +476,37 @@ export async function applyHashlinePatchJs(
       : path.resolve(baseDirectory, patch.filePath);
 
     let content = "";
+    let originalMode: number | undefined;
+
     try {
+      const fileStat = await fs.lstat(resolvedPath);
+      if (fileStat.isSymbolicLink()) {
+        return {
+          success: false,
+          updatedFiles: [],
+          output: `Refusing to edit symlink: ${patch.filePath}`,
+          error: "Symlink target refused",
+        };
+      }
+      if (!fileStat.isFile()) {
+        return {
+          success: false,
+          updatedFiles: [],
+          output: `Not a regular file: ${patch.filePath}`,
+          error: "Not a regular file",
+        };
+      }
+      originalMode = fileStat.mode & 0o777;
       content = await fs.readFile(resolvedPath, "utf-8");
-    } catch {
-      content = "";
+    } catch (err: any) {
+      if (err.code !== "ENOENT") {
+        return {
+          success: false,
+          updatedFiles: [],
+          output: `Failed to read ${patch.filePath}: ${err.message}`,
+          error: err.message,
+        };
+      }
     }
 
     if (patch.expectedTag) {
@@ -486,6 +626,7 @@ export async function applyHashlinePatchJs(
       sourceToRemove,
       relPath: moveDest ?? patch.filePath,
       newTag,
+      mode: originalMode,
     });
   }
 
@@ -501,7 +642,7 @@ export async function applyHashlinePatchJs(
         logLines.push(`Deleted: ${item.relPath}`);
       } catch {}
     } else {
-      await writeAtomic(item.destPath, item.content);
+      await writeAtomic(item.destPath, item.content, item.mode);
       if (item.sourceToRemove) {
         await fs.unlink(item.sourceToRemove).catch(() => {});
       }

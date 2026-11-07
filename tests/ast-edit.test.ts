@@ -54,6 +54,24 @@ describe("ast-edit tool", () => {
     const file = await fs.readFile(path.join(tempDir, "test.js"), "utf-8");
     if (result.success) {
       expect(file).toContain("logger.info");
+    } else {
+      expect(result.output).toContain("ast-grep binary not found");
+    }
+  });
+
+  it("fails with explicit prerequisite instruction when binary missing", async () => {
+    const origPath = process.env.PATH;
+    try {
+      process.env.PATH = "/nonexistent";
+      const result = await executeAstEdit(
+        { pattern: "foo", rewrite: "bar", path: "test.js" },
+        tempDir
+      );
+      expect(result.success).toBe(false);
+      expect(result.output).toContain("ast-grep binary not found");
+      expect(result.output).toContain("npm install -g @ast-grep/cli");
+    } finally {
+      process.env.PATH = origPath;
     }
   });
 });
