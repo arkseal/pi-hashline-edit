@@ -1,7 +1,6 @@
 # Development and compatibility
 
-Development checks pin Pi **1.5.0** and TypeBox **1.3.27**, matching the audited
-host. Wildcard peers follow Pi's module-sharing contract. Pi supplies those
+Development checks pin Pi **1.6.1** and TypeBox **1.4.3**. Wildcard peers follow Pi's module-sharing contract. Pi supplies those
 modules at runtime; do not put host packages in runtime dependencies.
 
 ```sh
